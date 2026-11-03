@@ -8,8 +8,9 @@ exports.run = async () => {
   const directory = process.env.ZBC_TEST_DIR;
   if (!directory || !path.isAbsolute(directory)) throw new Error("Set an absolute ZBC_TEST_DIR for isolated extension testing.");
   const checks = [];
+  const events = [];
   let pairing;
-  const bridge = new EditorBridge(() => {}, { load: () => pairing, save: value => { pairing = value; return true; } });
+  const bridge = new EditorBridge(event => events.push(event), { load: () => pairing, save: value => { pairing = value; return true; } });
   async function until(condition, label) {
     for (let attempt = 0; attempt < 150; attempt++) {
       if (condition()) { checks.push(label); return; }
@@ -24,12 +25,24 @@ exports.run = async () => {
     checks.push("connector activates in real VS Code extension host");
     const file = path.join(directory, "connected.js");
     fs.writeFileSync(file, "const value = 1;\n");
+    const backgroundFile = path.join(directory, "background.py");
+    fs.writeFileSync(backgroundFile, "def background(): pass\n");
+    const background = await vscode.workspace.openTextDocument(backgroundFile);
+    await vscode.window.showTextDocument(background, { preview: false });
     const document = await vscode.workspace.openTextDocument(file);
-    const editor = await vscode.window.showTextDocument(document);
+    const editor = await vscode.window.showTextDocument(document, { preview: false });
     const uri = document.uri.toString();
     const { code } = await bridge.start();
     await vscode.commands.executeCommand("zachsblockcoding.connect", code);
     await until(() => bridge.documents.has(uri), "actual VS Code shares selected document after authentication");
+    await until(() => bridge.documents.has(background.uri.toString()), "all already-open tabs including background Python are shared");
+    await until(() => events.some(event => event.type === "workspace" && event.folders.length), "VS Code workspace roots are mirrored");
+    const listing = await bridge.request({ type: "workspace-list", uri: vscode.Uri.file(directory).toString() });
+    assert.equal(listing.ok, true, listing.error);
+    assert(listing.workspace.entries.some(entry => entry.name === "background.py"));
+    const outside = await bridge.request({ type: "workspace-list", uri: vscode.Uri.file(path.dirname(directory)).toString() });
+    assert.equal(outside.ok, false);
+    checks.push("explorer lists workspace entries and rejects paths outside workspace");
     const originalVersion = document.version;
     const result = await bridge.edit({ uri, version: originalVersion, text: "const value = 2;\n" });
     assert.equal(result.ok, true, result.error);
@@ -49,8 +62,20 @@ exports.run = async () => {
     const second = path.join(directory, "second.js");
     fs.writeFileSync(second, "const second = true;\n");
     const secondDocument = await vscode.workspace.openTextDocument(second);
-    await vscode.window.showTextDocument(secondDocument);
+    await vscode.window.showTextDocument(secondDocument, { preview: false });
     await until(() => bridge.documents.has(secondDocument.uri.toString()), "switching VS Code files shares a second document");
+    const inactiveEdit = await bridge.edit({ uri, version: document.version, text: "const value = 4;\n" });
+    assert.equal(inactiveEdit.ok, true, inactiveEdit.error);
+    assert.equal(vscode.window.activeTextEditor.document.uri.toString(), secondDocument.uri.toString());
+    assert.equal(document.isDirty, true);
+    assert.equal(fs.readFileSync(file, "utf8"), "const value = 3;\n");
+    checks.push("editing an inactive block tab preserves VS Code focus and unsaved buffer");
+    const explorerFile = path.join(directory, "explorer.py");
+    fs.writeFileSync(explorerFile, "def explorer(): pass\n");
+    const opened = await bridge.request({ type: "workspace-open", uri: vscode.Uri.file(explorerFile).toString() });
+    assert.equal(opened.ok, true, opened.error);
+    assert.equal(opened.document.languageId, "python");
+    checks.push("explorer opens files through VS Code and returns authoritative text");
     assert.equal((await bridge.request({ type: "focus", uri })).ok, true);
     checks.push("standalone tab can request focus of an already shared VS Code document");
     bridge.stop();

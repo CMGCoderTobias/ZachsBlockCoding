@@ -1,5 +1,5 @@
 import * as Blockly from "blockly";
-import { parseSource, parseEditableSource, printModel, replaceSourceRange, visitNodes } from "../core/sourceModel.js";
+import { parseSource, parseEditableSource, recoverSource, printModel, replaceSourceRange, visitNodes } from "../core/sourceModel.js";
 import { registerSourceBlocks, renderSource, separateRoots, showBlockHelpers, workspaceModel, blockPositions, selectedSource } from "./sourceBlocks.js";
 import { createAuthoringTools } from "./authoringTools.js";
 import { createToolbox } from "./blockTemplates.js";
@@ -7,6 +7,7 @@ import { createFileBrowser } from "./fileBrowser.js";
 import { editorText, savedText } from "../core/documentText.js";
 import { runJavaScript } from "./runner.js";
 import logoUrl from "../../assets/logo.svg";
+import { engineBlocks, engineFile } from "../core/engineBlocks.js";
 
 const SAMPLE = `function greet(name) {\n  if (name) {\n    console.log("Hello, " + name);\n  } else {\n    console.log("Hello!");\n  }\n}\n\nfunction total(values) {\n  return values.reduce((sum, value) => sum + value, 0);\n}\n\ngreet("Zach");\nconsole.log(total([1, 2, 3]));\n`;
 const SNIPPETS = { log: 'console.log("Hello");', variable: 'const value = 1;', condition: 'if (true) {\n  console.log("Inside if");\n}', function: 'function example() {\n  return 1;\n}' };
@@ -30,6 +31,30 @@ export function initApp(root) {
     <section class="panel inspector"><div class="panelHeader"><label for="blockText" id="selection" class="title">Select a block to edit its code</label><div class="actions"><select id="snippet" aria-label="Snippet"><option value="log">Console log</option><option value="variable">Variable</option><option value="condition">If statement</option><option value="function">Function</option></select><button class="btn" data-action="insert">Insert at code cursor</button><button class="btn primary" data-action="apply">Apply block edit</button></div></div><textarea id="blockText" class="editor" spellcheck="false" aria-label="Selected block source" disabled></textarea></section>
     <pre id="output" class="output" aria-label="Run output">Run executes browser JavaScript in a disposable worker. Node imports and DOM APIs are not supported yet.</pre></div>`;
   const source = root.querySelector("#source");
+  root.querySelector('[data-action="open"]').textContent = "Open File";
+  const analyzeButton = document.createElement("button");
+  analyzeButton.className = "btn";
+  analyzeButton.dataset.action = "analyze";
+  analyzeButton.textContent = "Analyze code";
+  root.querySelector(".documentTools").append(analyzeButton);
+  let followEditor = false;
+  try { followEditor = localStorage.getItem("zbc.followEditor") === "true"; } catch {}
+  const followLabel = document.createElement("label");
+  const followToggle = document.createElement("input");
+  followToggle.type = "checkbox";
+  followToggle.id = "followEditor";
+  followToggle.checked = followEditor;
+  followToggle.addEventListener("change", () => {
+    followEditor = followToggle.checked;
+    try { localStorage.setItem("zbc.followEditor", String(followEditor)); } catch {}
+  });
+  followLabel.append(followToggle, " Follow VS Code tab");
+  root.querySelector(".documentTools").append(followLabel);
+  const editSection = document.createElement("button");
+  editSection.className = "btn";
+  editSection.textContent = "Edit selected source";
+  editSection.dataset.action = "editSection";
+  root.querySelector(".blocksPanel .panelHeader").append(editSection);
   void window.zbc?.appInfo?.().then(info => {
     if (info?.version) root.querySelector(".pill").textContent = `v${info.version} · JavaScript prototype`;
   }).catch(() => {});
@@ -74,11 +99,22 @@ export function initApp(root) {
   let switching = false;
   let switchChain = Promise.resolve();
   let editorConnected = false;
+  let workspaceConnected = false;
+  let javaScriptToolbox;
   let remoteUnavailable = false;
   let unavailableMessage = "";
   let editorQueue = Promise.resolve();
+  function parserName() {
+    const extensions = { javascript: "js", javascriptreact: "jsx", typescript: "ts", typescriptreact: "tsx", python: "py", html: "html", css: "css", cpp: "cpp", csharp: "cs", plaintext: "txt", json: "json", jsonc: "jsonc", markdown: "md" };
+    return remote ? `buffer.${extensions[remote.languageId] || "txt"}` : currentName;
+  }
   const fileBrowser = createFileBrowser(root.querySelector(".explorer"), async relative => {
-    if (editorConnected) throw new Error("Select files in VS Code while connected; disconnect to browse standalone files.");
+    if (editorConnected) {
+      const result = await window.zbc.requestEditor({ type: "workspace-open", uri: relative });
+      if (!result.ok) throw new Error(result.error || "VS Code could not open this file.");
+      if (result.document) await receiveEditor({ type: "snapshot", document: result.document, select: true });
+      return;
+    }
     if (tabs.size >= 20) throw new Error("Close a tab before opening more files (20-tab limit).");
     const result = await window.zbc.openProjectSource(relative);
     if (result.error) throw new Error(result.error);
@@ -159,15 +195,18 @@ export function initApp(root) {
     return tab;
   }
   async function flushBlocks() {
+    if (remote?.pending) throw new Error("Wait for VS Code to acknowledge the current edit before switching tabs.");
     Blockly.WidgetDiv.hide();
     if (workspace.isDragging()) throw new Error("Finish dragging before switching files.");
-    if (model?.source === source.value && !host.inert && !remote?.pending) {
+    clearTimeout(blockDebounce);
+    if (!model?.engine && model?.source === source.value && !host.inert && !remote?.pending) {
       const edited = workspaceModel(workspace, model);
       if (printModel(edited) !== source.value) {
         await commit(printModel(edited), false, edited);
         if (remote?.connected) await submitRemote();
       }
     }
+    if (remote?.connected && !externalConflict && source.value !== savedSource) await submitRemote();
   }
   function activateTab(tab, focusEditor = true) {
     const operation = switchChain.then(() => performActivateTab(tab, focusEditor));
@@ -190,6 +229,7 @@ export function initApp(root) {
       source.value = tab.source; savedSource = tab.savedSource; currentName = tab.name; fileToken = tab.token;
       baseHash = tab.baseHash; model = tab.model; selectedId = tab.selectedId; positions = tab.positions;
       history = tab.history; historyIndex = tab.historyIndex; remote = tab.remote;
+      if (remote?.connected) { remoteUnavailable = false; host.hidden = false; }
       externalConflict = tab.externalConflict;
       externalNotice.hidden = !externalConflict; externalNotice.textContent = tab.externalMessage;
       output.textContent = tab.output;
@@ -204,7 +244,7 @@ export function initApp(root) {
       const disk = await window.zbc?.activateSource?.(fileToken);
       if (disk?.error) showConflict(disk.error);
       else if (disk) receiveExternal(disk);
-      if (remote?.connected && focusEditor) await window.zbc.requestEditor({ type: "focus", uri: remote.uri });
+      if (remote?.connected && focusEditor && followEditor) await window.zbc.requestEditor({ type: "focus", uri: remote.uri });
       updateTitle();
     } finally { switching = false; }
   }
@@ -277,6 +317,7 @@ export function initApp(root) {
       blocksOnly = true;
       root.querySelector("#connectionStatus").textContent = "VS Code connected · loading active editor…";
     } else if (event.type === "unavailable") {
+      if (!followEditor && remote?.connected) return;
       remoteUnavailable = true;
       unavailableMessage = event.message;
       host.inert = true;
@@ -285,8 +326,17 @@ export function initApp(root) {
       status.textContent = event.message;
       root.querySelector("#connectionStatus").textContent = "VS Code active file has no block view";
     } else if (event.type === "disconnected" || event.type === "closed") {
-      if (event.type === "disconnected") { editorConnected = false; remoteUnavailable = false; host.hidden = false; host.inert = false; }
+      if (event.type === "disconnected") { editorConnected = false; workspaceConnected = false; fileBrowser.disconnect(); remoteUnavailable = false; host.hidden = false; host.inert = false; }
       for (const tab of tabs.values()) if (tab.remote && (event.type === "disconnected" || tab.remote.uri === event.uri)) {
+        const draft = tab === activeTab ? pendingEdits() : tab.source !== tab.savedSource || tab.detailDirty || tab.externalConflict;
+        if (event.type === "closed" && !draft && !tab.remote.dirty) {
+          const next = [...tabs.values()].find(item => item !== tab && item.remote?.connected);
+          if (tab !== activeTab || next) {
+            if (tab === activeTab) await activateTab(next, false);
+            tabs.delete(tab.id);
+            continue;
+          }
+        }
         tab.remote.connected = false;
         tab.savedSource = "";
         if (tab === activeTab) {
@@ -295,18 +345,26 @@ export function initApp(root) {
         }
       }
       root.querySelector("#connectionStatus").textContent = editorConnected ? "VS Code connected" : "Standalone · disconnected";
+    } else if (event.type === "workspace") {
+      workspaceConnected = true;
+      await fileBrowser.connect(event.folders);
+    } else if (event.type === "tabs") {
+      const ordered = event.uris.map(uri => [...tabs.values()].find(tab => tab.remote?.uri === uri)).filter(Boolean);
+      for (const tab of ordered) { tabs.delete(tab.id); tabs.set(tab.id, tab); }
+      if (event.truncated) status.textContent = "Showing the first 20 shared VS Code tabs; additional tabs remain safe in VS Code.";
     } else if (event.type === "snapshot") {
       const document = event.document;
-      if (event.active) { remoteUnavailable = false; host.hidden = false; host.inert = false; }
-      root.querySelector("#connectionStatus").textContent = "VS Code connected · active files followed automatically";
+      const shouldSelect = event.select || event.active && followEditor || !remote?.connected;
+      if (shouldSelect) { remoteUnavailable = false; host.hidden = false; host.inert = false; }
+      root.querySelector("#connectionStatus").textContent = followEditor ? "VS Code connected · following active tab" : "VS Code connected · independent block tab";
       if (closedRemoteViews.has(document.uri)) {
-        if (!event.active) return;
+        if (!event.active && !event.select) return;
         closedRemoteViews.delete(document.uri);
       }
       let tab = [...tabs.values()].find(item => item.remote?.uri === document.uri);
       if (!tab) {
         tab = newTab({ name: document.name, source: document.text, remote: { ...document, connected: true, latest: document, pending: false } });
-        await activateTab(tab, false);
+        if (shouldSelect) await activateTab(tab, false);
       } else {
         const link = tab.remote;
         if (document.version < link.version && link.connected) return;
@@ -326,7 +384,7 @@ export function initApp(root) {
           link.version = document.version;
           link.dirty = document.dirty;
           link.connected = true;
-          if (event.active && activeTab !== tab) await activateTab(tab, false);
+          if (shouldSelect && activeTab !== tab) await activateTab(tab, false);
           else if (event.active && activeTab === tab) status.textContent = model?.diagnostic || "Code and blocks synchronized · visual placement does not change source order";
           updateTitle();
           return;
@@ -342,7 +400,7 @@ export function initApp(root) {
           tab.externalMessage = "VS Code changed while a local block edit was pending. Both versions are preserved. Reload from disk / VS Code to accept VS Code, or Save As to keep the local version.";
           if (tab === activeTab) showConflict(tab.externalMessage);
         }
-        if (event.active && activeTab !== tab && !switching) await activateTab(tab, false);
+        if (shouldSelect && activeTab !== tab && !switching) await activateTab(tab, false);
       }
     }
     updateTitle();
@@ -376,7 +434,8 @@ export function initApp(root) {
     }
   }
   void createToolbox().then(toolbox => {
-    if (!disposed) workspace.updateToolbox(toolbox);
+    javaScriptToolbox = toolbox;
+    if (!disposed && !model?.engine) workspace.updateToolbox(toolbox);
   }).catch(error => { if (!disposed) status.textContent = `Toolbox could not load: ${error.message}`; });
 
   function updateTitle() {
@@ -387,7 +446,11 @@ export function initApp(root) {
     if (editorConnected && remoteUnavailable) { status.textContent = unavailableMessage; status.classList.add("syntaxWarning"); }
     if (unavailable) host.inert = true;
     for (const action of ["blank", "new", "open", "folder", "refreshFolder", "saveAs"]) root.querySelector(`[data-action="${action}"]`).disabled = editorConnected;
+    for (const action of ["folder", "refreshFolder"]) root.querySelector(`[data-action="${action}"]`).disabled = editorConnected && !workspaceConnected;
     for (const action of ["save", "apply", "insert", "undo", "redo", "run", "reload"]) root.querySelector(`[data-action="${action}"]`).disabled = unavailable;
+    for (const action of ["insert", "run", "reference", "lists"]) if (model?.engine) root.querySelector(`[data-action="${action}"]`).disabled = true;
+    root.querySelector('[data-action="reference"]').disabled = !!model?.engine;
+    root.querySelector('[data-action="lists"]').disabled = !!model?.engine || !selectedId;
     root.querySelector("#toggleMode").disabled = !remote?.connected;
     root.querySelector("#toggleMode").textContent = blocksOnly ? "Show code preview" : "Blocks only";
     root.querySelector(".app").classList.toggle("blocks-only", editorConnected && blocksOnly);
@@ -417,7 +480,9 @@ export function initApp(root) {
     try {
       await new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0)));
       if (disposed || expected !== revision) return false;
-      const textOnly = !/\.(js|mjs|cjs|jsx)$/i.test(currentName) && !remote;
+      const analysisName = parserName();
+      const indexed = engineFile(analysisName);
+      const textOnly = !/\.(js|mjs|cjs|jsx)$/i.test(analysisName) && !indexed;
       root.querySelector(".workbench").classList.toggle("text-only", textOnly);
       if (textOnly) {
         Blockly.Events.disable();
@@ -430,14 +495,33 @@ export function initApp(root) {
         return true;
       }
       let parsed;
-      if (editedModel) {
+      const previous = model?.diagnostic ? activeTab.lastValidModel || model : model;
+      if (indexed) {
+        let analysis;
+        for (let attempt = 0; attempt < 30; attempt++) {
+          if (disposed || expected !== revision) return false;
+          analysis = await window.zbc?.analyze({ filePath: analysisName, source: text });
+          if (!analysis?.error?.includes("already running")) break;
+          await new Promise(resolve => setTimeout(resolve, 100));
+        }
+        if (!analysis || analysis.error) {
+          parsed = recoverSource(text, previous, analysis?.error || "Desktop analyzer unavailable");
+          parsed.engine = true;
+          visitNodes(parsed, node => { node.engine = true; });
+        } else parsed = engineBlocks(text, analysis, previous);
+      } else if (editedModel) {
         try { parsed = await parseSource(text, editedModel); }
-        catch { parsed = await parseEditableSource(text, model); }
-      } else parsed = await parseEditableSource(text, model);
+        catch { parsed = await parseEditableSource(text, previous); }
+      } else parsed = await parseEditableSource(text, previous);
       if (disposed || expected !== revision || source.value !== text) return false;
       if (printModel(parsed) !== text) throw new Error("Round-trip check failed; source preserved");
       positions = { ...positions, ...blockPositions(workspace) };
       model = parsed;
+      if (!model.diagnostic) activeTab.lastValidModel = model;
+      if (javaScriptToolbox && !!workspace.engineMode !== !!model.engine) {
+        workspace.engineMode = !!model.engine;
+        workspace.updateToolbox(model.engine ? { kind: "categoryToolbox", contents: [] } : javaScriptToolbox);
+      }
       renderSource(workspace, model, positions);
       positions = blockPositions(workspace);
       select(workspace.getBlockById(selectedId));
@@ -446,7 +530,8 @@ export function initApp(root) {
       status.classList.toggle("syntaxWarning", !!model.diagnostic);
       status.textContent = model.diagnostic
         ? `⚠ ${model.diagnostic} — incomplete code is in a warning block. Unchanged blocks retain their last known structure; select the warning block to repair it.`
-        : `${model.nodes.length} independent sections · code and blocks synchronized`;
+        : `${model.nodes.length} independent sections · code and blocks synchronized${model.engine ? " · engine source sections (edit via inspector)" : ""}`;
+      updateTitle();
       return true;
     } catch (error) {
       if (expected === revision) status.textContent = `Incomplete or invalid JavaScript: ${error.message}. Source kept; block editing paused.`;
@@ -469,7 +554,7 @@ export function initApp(root) {
   }
   async function commit(text, validate = true, editedModel = null) {
     const expected = revision;
-    if (validate && !model?.diagnostic) await parseSource(text);
+    if (validate && !model?.diagnostic && !model?.engine) await parseSource(text);
     if (expected !== revision) throw new Error("Code changed during this edit. Try again with the latest source.");
     remember(source.value);
     source.value = text;
@@ -486,6 +571,7 @@ export function initApp(root) {
     }
   });
   function queueBlockEdit() {
+    if (model?.engine) { positions = blockPositions(workspace); return; }
     clearTimeout(blockDebounce);
     blocksPending = true;
     const expected = revision;
@@ -524,6 +610,49 @@ export function initApp(root) {
   });
 
   const actions = {
+    editSection() {
+      if (!selectedId) throw new Error("Select a block first.");
+      blocksOnly = false;
+      updateTitle();
+      detail.focus();
+    },
+    async analyze() {
+      if (!window.zbc?.analyze) throw new Error("Analysis requires the desktop app.");
+      if (remoteUnavailable) throw new Error("No current editor document is available to analyze.");
+      const tab = activeTab;
+      const text = source.value;
+      const name = currentName;
+      analyzeButton.disabled = true;
+      analyzeButton.textContent = "Analyzing…";
+      output.textContent = "Analyzing current text without running or saving it…";
+      try {
+        const result = await window.zbc.analyze({ filePath: parserName(), source: text });
+        if (disposed || activeTab !== tab) return;
+        if (source.value !== text || currentName !== name) {
+          output.textContent = "Code changed during analysis. Click Analyze code again for the current text.";
+          return;
+        }
+        if (result.error) throw new Error(result.error);
+        if (!result.supported) {
+          output.textContent = "ZachCodingStream does not support this file type yet. Your source is unchanged.";
+          return;
+        }
+        output.textContent = [
+          `ZachCodingStream ${result.engineVersion} · ${result.language}${result.cached ? " · cached" : ""}`,
+          `${result.symbolCount} symbols · ${result.importCount} imports · ${result.callCount} calls · ${result.diagnosticCount} syntax diagnostics`,
+          "Read-only analysis. Editable blocks and Run remain JavaScript-only. This is not a full compiler/type checker.",
+          ...result.diagnostics.map(item => `Warning ${item.line}:${item.column || 1}: ${item.message}`),
+          ...result.symbols.map(item => `${item.startLine}–${item.endLine}  ${item.type}: ${item.name}`),
+          ...(result.symbolCount > result.symbols.length ? ["Only the first 2,000 symbols are shown."] : []),
+          ...(result.diagnosticCount > result.diagnostics.length ? ["Only the first 100 diagnostics are shown."] : []),
+        ].join("\n");
+      } catch (error) {
+        if (!disposed && activeTab === tab) output.textContent = `Analysis failed: ${error.message}. Your source is unchanged.`;
+      } finally {
+        analyzeButton.disabled = false;
+        analyzeButton.textContent = "Analyze code";
+      }
+    },
     async connector() {
       const result = await window.zbc?.showConnector?.();
       if (!result || result.error) throw new Error(result?.error || "Use the desktop app to locate the extension.");
@@ -549,7 +678,6 @@ export function initApp(root) {
       if (!result || result.canceled) return;
       if (result.error) throw new Error(result.error);
       await openResult(result);
-      if (result.symbols) output.textContent = `ZachCodingStream: ${result.symbols.length} symbols indexed. Analysis is advisory; editor parsing is independent.`;
     },
     async save(saveAs = false) {
       if (editorConnected && (saveAs || !remote?.connected)) throw new Error("Use VS Code to save while connected; disconnect for a standalone copy.");

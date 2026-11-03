@@ -30,7 +30,7 @@
   },
   "dependencies": {
     "@babel/parser": "^7.29.3",
-    "@zachscodingstream/engine": "^0.0.1",
+    "@zachscodingstream/engine": "^0.1.0",
     "blockly": "^12.5.1"
   }
 }

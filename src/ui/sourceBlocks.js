@@ -15,6 +15,7 @@ export function registerSourceBlocks() {
     saveExtraState() { return this.sourceNode; },
     loadExtraState(node) {
       this.sourceNode = node;
+      if (node.engine) this.setDeletable(false);
       this.setFieldValue(node.diagnostic ? "⚠ Incomplete / invalid code" : titles[node.kind] || node.kind, "TITLE");
       this.setColour(node.diagnostic ? 0 : node.slots.length ? 265 : titles[node.kind] ? 210 : 35);
       if (node.diagnostic) this.setWarningText(node.diagnostic);
@@ -66,6 +67,7 @@ export function registerSourceBlocks() {
       });
       this.helperInputs.forEach(input => input.setVisible(false));
       this.setTooltip("Click a white field to edit; Enter applies it. Drag premade blocks from a toolbox category and connect them to a body. Use the source inspector for unrestricted edits.");
+      if (node.engine) this.setTooltip("Engine-indexed source section. Select it and use Edit selected source. Line spans are preserved exactly; moving the diagram does not reorder code.");
     },
   };
 }
@@ -127,6 +129,7 @@ export function renderSource(workspace, model, positions = {}) {
         let connection = block.getInput(`BODY${index}`).connection;
         for (const child of slot.nodes) {
           const childBlock = make(child);
+          if (child.engine) childBlock.setMovable(false);
           connection.connect(childBlock.previousConnection);
           connection = childBlock.nextConnection;
         }
@@ -139,6 +142,7 @@ export function renderSource(workspace, model, positions = {}) {
     model.nodes.forEach(node => {
       const existing = reusable.get(node.id);
       const block = existing || make(node);
+      if (node.engine) { block.setPreviousStatement(false); block.setNextStatement(false); }
       if (existing) updateMetadata(block, node);
       const position = positions[node.id];
       if (!existing) block.moveBy(position?.x ?? 30, position?.y ?? offset);

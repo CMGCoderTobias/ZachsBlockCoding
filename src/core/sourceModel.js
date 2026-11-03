@@ -92,6 +92,11 @@ export function replaceSourceRange(source, start, end, replacement) {
 export async function parseEditableSource(source, previous = null) {
   try { return await parseSource(source, previous); }
   catch (error) {
+    return recoverSource(source, previous, error.message);
+  }
+}
+
+export function recoverSource(source, previous, diagnostic) {
     const original = previous?.source || "";
     let start = 0;
     while (start < original.length && start < source.length && original[start] === source[start]) start++;
@@ -99,7 +104,6 @@ export async function parseEditableSource(source, previous = null) {
     let newEnd = source.length;
     while (end > start && newEnd > start && original[end - 1] === source[newEnd - 1]) { end--; newEnd--; }
     const delta = source.length - original.length;
-    const diagnostic = error.message;
     function shifted(node, offset) {
       return { ...node, start: node.start + offset, end: node.end + offset,
         slots: node.slots.map(slot => ({ ...slot, nodes: slot.nodes.map(child => shifted(child, offset)) })) };
@@ -136,5 +140,4 @@ export async function parseEditableSource(source, previous = null) {
     recovered = { ...recovered, source, diagnostic };
     if (printModel(recovered) !== source) recovered = { nodes: [warning(0, source.length)], trailing: "", source, diagnostic };
     return recovered;
-  }
 }

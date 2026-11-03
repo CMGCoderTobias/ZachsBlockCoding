@@ -2,6 +2,7 @@ const { contextBridge, ipcRenderer } = require("electron");
 
 contextBridge.exposeInMainWorld("zbc", {
   appInfo: () => ipcRenderer.invoke("zbc:app-info"),
+  analyze: payload => ipcRenderer.invoke("zbc:analyze", payload),
   startupReady: () => ipcRenderer.invoke("zbc:startup-ready"),
   showConnector: () => ipcRenderer.invoke("zbc:connector"),
   openSource: () => ipcRenderer.invoke("zbc:open-source"),

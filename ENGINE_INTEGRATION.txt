@@ -1,0 +1,43 @@
+Published engine integration - November 3, 2026
+==============================================
+
+ZachsBlockCoding now depends on @zachscodingstream/engine ^0.1.0 from the public
+npm registry, with the exact resolved version and integrity in package-lock.json.
+There are no links to the local ZachCodingStream checkout.
+
+Use Open File or Open Folder, then Analyze code. Analysis reads the current
+editor text, including unsaved changes, without reading the file independently,
+saving it, or executing it. This also uses the current synchronized buffer when
+VS Code owns a supported document. The existing connector still shares only
+JavaScript/JSX; use standalone Open File for other languages. Results appear
+in the output panel: symbol names,
+line spans, import/call counts and recovered syntax diagnostics.
+
+JavaScript/TypeScript, Python, HTML, CSS, C++ and C# can be analyzed. Editable
+blocks and Run still support JavaScript only. Recognition is not a converter,
+compiler, runtime or type checker. Unsupported types remain ordinary text.
+JavaScript parse failures returned silently by the engine are checked with Babel
+when the engine returns an empty analysis, rather than presented as success.
+
+Analysis runs only on request, not on every keystroke or across the whole folder.
+One disposable worker runs at a time, with a 10-second deadline and 1 MiB input
+limit. Workers terminate after each request. Only the most recent result is
+cached in memory, keyed by exact filename and source. Display is capped at
+2,000 symbols and 100 diagnostics. Stale responses do not replace another tab's
+output or present results for text changed during analysis.
+
+The existing disk Indexer also includes the engine version in its cache check,
+so unchanged files are reindexed after a parser upgrade. Normal opening no
+longer silently runs an extra parser on the Electron main thread.
+
+New native Tree-sitter dependencies are kept outside the browser bundle.
+Packaged startup validation exercises all supported families in Electron
+workers, not just Node or JavaScript. A new app release/install is separate;
+these development changes do not replace the published 0.1.0 release.
+
+Verified on this Windows PC: 36 Node tests, 78 Electron UI checks, and packaged
+executable startup with JS, TS, Python, HTML, CSS, C++ and C# analysis. The native
+modules work with the installed Electron version without a rebuild. The license
+collector accepts the published engine metadata's UTF-8 BOM. Electron Builder
+still logs a harmless metadata-cleanup warning for that BOM; its fallback keeps
+the original package metadata, and the packaged parser checks pass.

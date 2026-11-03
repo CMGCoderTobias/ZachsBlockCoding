@@ -1,0 +1,25 @@
+Offline installer follow-up
+==========================
+
+The original 0.1.0 Setup.exe on GitHub is online-only. The separate
+ZachsBlockCoding-0.1.0-Offline-Setup.exe embeds signed app and agent packages.
+Building it locally does not replace the original GitHub release asset.
+
+After RebornPublisher has produced the signed app release, run:
+  ./scripts/Build-OfflineSetup.ps1 -AgentVersion 1.1.1
+
+The agent version selects an existing signed release, not unfinished source.
+The updated RebornUpdateAgent installer builder compiles the offline-capable
+bootstrap and installer. It validates the embedded manifests and payloads.
+The installed shared updater is reused when it is already this version or newer.
+
+For this PC, reuse the existing shared updater rather than creating a second
+agent with a separate registration database. Install the app under:
+  D:\Reborn Entertainment\Apps\ZachsBlockCoding
+Pass --staging-root and --cache-root pointing to D: as well. App data lives
+beside the install root in ZachsBlockCoding.data, not in the source checkout.
+The shared updater's existing C: location still holds its registrations.
+
+Offline installation does not fix a missing online feed. Future update checks
+still require the kosradio app mapping to be deployed. Existing updater
+download/cache defaults are separate from the installer's D: cache override.

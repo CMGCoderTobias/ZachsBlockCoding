@@ -23,6 +23,14 @@
       if (rectangle.left < other.right && rectangle.right > other.left && rectangle.top < other.bottom && rectangle.bottom > other.top) throw new Error("Rendered independent blocks overlap");
     }
     checks.push("measured independent SVG block trees do not overlap");
+    click("analyze");
+    await until(() => document.querySelector("#output").textContent.includes("Read-only analysis."), "published engine analyzes current editor text through IPC");
+    if (!document.querySelector("#output").textContent.includes("greet")) throw new Error("Analysis did not report current symbols");
+    click("analyze");
+    await until(() => document.querySelector("#output").textContent.includes("cached"), "unchanged analysis reuses bounded cache");
+    const pythonAnalysis = await window.zbc.analyze({ filePath: "unsaved.py", source: "def live_buffer(): pass\ndef broken(:" });
+    if (!pythonAnalysis.symbolCount || !pythonAnalysis.diagnosticCount) throw new Error("Electron Python analysis did not recover symbols and diagnostics");
+    checks.push("native Python parser recovers unsaved text in Electron");
     click("run");
     await until(() => document.querySelector("#output").textContent.includes("[log] 6"), "example runtime output");
     const original = source.value;
@@ -122,8 +130,7 @@
     if (!wrapped || wrapped.querySelectorAll('tspan').length < 2 || !wrapped.textContent.includes(literal)) throw new Error('Long editable literal was truncated instead of wrapped');
     checks.push('long literal renders complete across multiple SVG lines');
     const visibleHelpers = () => [...document.querySelectorAll('#blockly text')].filter(field => /no\sawait|Change\sfunction/.test(field.textContent) && getComputedStyle(field).visibility !== 'hidden' && field.getBoundingClientRect().width > 0);
-    if (visibleHelpers().length) throw new Error('Unselected helper controls clutter the block view');
-    checks.push('unselected optional helpers are hidden');
+    await until(() => visibleHelpers().length === 0, 'unselected optional helpers are hidden');
     selectFirstRoot();
     await until(() => visibleHelpers().length >= 2, "selecting call reveals optional helper controls");
     click('reference');

@@ -32,6 +32,28 @@ module.exports = async function checkWorkspace(win, runtime) {
   await until(`document.querySelector('#source').value === 'const first = 11;'`, "redo history survives file switches");
   await file("notes.txt");
   await until(`document.querySelector('.workbench').classList.contains('text-only') && document.querySelector('#source').value === 'Project notes'`, "non-JavaScript file opens as text without fake blocks");
+  await file("worker.py");
+  await until(`document.querySelector('#status').textContent.includes('engine source sections') && document.querySelectorAll('#blockly .blocklyBlockCanvas .blocklyDraggable').length >= 3`, "Python engine symbols render nested source blocks");
+  await evaluate(`document.querySelector('#source').value=document.querySelector('#source').value.replace('print("hello")','print(');document.querySelector('#source').dispatchEvent(new Event('input',{bubbles:true}));`);
+  await until(`document.querySelector('#status').textContent.includes('warning block')`, "incomplete Python keeps usable structure with a warning block");
+  await file("two.js");
+  await until(`document.querySelector('#source').value === 'const second = 2;'`, "switch away from unsaved invalid Python");
+  await evaluate(`[...document.querySelectorAll('[role="tab"]')].find(button => button.title.endsWith('worker.py')).click()`);
+  await until(`document.querySelector('#source').value.includes('print(') && document.querySelector('#status').textContent.includes('warning block')`, "returning to Python preserves unsaved text and warning structure");
+  await evaluate(`document.querySelector('#source').value=document.querySelector('#source').value.replace('print(','print("repaired")');document.querySelector('#source').dispatchEvent(new Event('input',{bubbles:true}));`);
+  await until(`document.querySelector('#status').textContent.includes('engine source sections')`, "valid Python restores structured blocks after tab switch");
+  await evaluate(`(() => {
+    const shape=document.querySelector('#blockly .blocklyBlockCanvas > .blocklyDraggable .blocklyPath');
+    const box=shape.getBoundingClientRect();
+    const props={bubbles:true,pointerId:15,pointerType:'mouse',button:0,clientX:box.x+18,clientY:box.y+12};
+    shape.dispatchEvent(new PointerEvent('pointerdown',{...props,buttons:1}));
+    document.dispatchEvent(new PointerEvent('pointerup',{...props,buttons:0}));
+  })()`);
+  await until(`!document.querySelector('#blockText').disabled`, "engine block exposes its exact source in inspector");
+  await click("editSection");
+  await evaluate(`document.querySelector('#blockText').value=document.querySelector('#blockText').value.replace('repaired','block edit')`);
+  await click("apply");
+  await until(`document.querySelector('#source').value.includes('block edit') && document.querySelector('#status').textContent.includes('engine source sections')`, "editing an engine block updates Python source and rebuilds its structure");
   await evaluate(`document.querySelector('.fileTree details').open=true`);
   await until(`!![...document.querySelectorAll('.fileEntry')].find(element=>element.textContent === 'nested.js')`, "nested directory loads on expansion");
   await file("windows.js");
@@ -52,7 +74,12 @@ module.exports = async function checkWorkspace(win, runtime) {
   let document = { uri: "file:///D:/remote-smoke.js", name: "remote-smoke.js", languageId: "javascript", text: "const value = 1;", version: 1, dirty: true };
   let edits = 0;
   const send = channel(socket, message => {
-    if (message.type === "ready") send({ type: "snapshot", ...document, active: true });
+    if (message.type === "ready") {
+      send({ type: "snapshot", ...document, active: true });
+      send({ type: "workspace", folders: [{ name: "Remote project", relative: "file:///D:/remote-project", directory: true }] });
+    }
+    if (message.type === "workspace-list") send({ type: "result", requestId: message.requestId, ok: true, workspace: { entries: [{ name: "remote-smoke.js", relative: document.uri, directory: false }] } });
+    if (message.type === "workspace-open") send({ type: "result", requestId: message.requestId, ok: true, document });
     if (message.type === "edit") {
       if (message.baseVersion !== document.version) throw new Error("Test client received stale edit");
       document = { ...document, text: document.text.slice(0, message.start) + message.text + document.text.slice(message.end), version: document.version + 1 };
@@ -65,6 +92,25 @@ module.exports = async function checkWorkspace(win, runtime) {
   socket.on("error", () => {});
   try {
     await until(`document.querySelector('#source').value === 'const value = 1;' && document.querySelector('#source').readOnly`, "unsaved editor snapshot opens a connected tab");
+    await until(`document.querySelector('.folderName').textContent === 'VS Code workspace'`, "connected explorer automatically mirrors VS Code roots");
+    await evaluate(`document.querySelector('.fileTree details').open=true`);
+    await until(`!!document.querySelector('.fileEntry[data-file="file:///D:/remote-smoke.js"]')`, "connected explorer lists files through VS Code");
+    await file("remote-smoke.js");
+    await until(`document.querySelector('#source').value === 'const value = 1;'`, "explorer opens authoritative unsaved editor buffer");
+    const other = { uri: "file:///D:/other-smoke.js", name: "other-smoke.js", languageId: "javascript", text: "function other() { return 2; }", version: 1, dirty: true };
+    send({ type: "snapshot", ...other, active: true });
+    await until(`[...document.querySelectorAll('[role="tab"]')].some(tab => tab.title === 'other-smoke.js') && document.querySelector('#source').value === 'const value = 1;'`, "independent block tab remains selected while another VS Code tab becomes active");
+    await evaluate(`[...document.querySelectorAll('[role="tab"]')].find(tab => tab.title === 'other-smoke.js').click()`);
+    await until(`document.querySelector('#source').value === ${JSON.stringify(other.text)}`, "background shared tab opens independently");
+    await evaluate(`[...document.querySelectorAll('[role="tab"]')].find(tab => tab.title === 'remote-smoke.js').click()`);
+    await until(`document.querySelector('#source').value === 'const value = 1;'`, "switching back preserves unsaved editor text");
+    const incomplete = { ...other, version: 2, text: other.text + "\nconst pending =" };
+    send({ type: "snapshot", ...incomplete, active: true });
+    await evaluate(`[...document.querySelectorAll('[role="tab"]')].find(tab => tab.title === 'other-smoke.js').click()`);
+    await until(`document.querySelector('#source').value === ${JSON.stringify(incomplete.text)} && document.querySelector('#status').textContent.includes('warning block')`, "inactive tab update preserves valid function and isolates unfinished code on return");
+    await evaluate(`[...document.querySelectorAll('[role="tab"]')].find(tab => tab.title === 'remote-smoke.js').click()`);
+    await until(`document.querySelector('#source').value === 'const value = 1;'`, "other tab remains intact after incomplete background edit");
+    await evaluate(`document.querySelector('#followEditor').checked=true;document.querySelector('#followEditor').dispatchEvent(new Event('change'));`);
     await until(`getComputedStyle(document.querySelector('.sourcePanel')).display === 'none' && getComputedStyle(document.querySelector('.inspector')).display === 'none'`, "connected blocks-only mode hides both typing panes");
     await until(`document.querySelector('[data-action="saveAs"]').disabled && document.querySelector('[data-action="open"]').disabled`, "connected mode pauses independent disk operations");
     send({ type: "unavailable", message: "No blocks for python: JavaScript/JSX only." });

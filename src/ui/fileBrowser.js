@@ -1,8 +1,13 @@
 export function createFileBrowser(host, openFile, report) {
   let folderName = "";
+  let connected = false;
+  let generation = 0;
   async function populate(container, relative, initial) {
-    const result = initial || await window.zbc.listFolder(relative);
+    const expected = generation;
+    const response = initial || (connected ? await window.zbc.requestEditor({ type: "workspace-list", uri: relative }) : await window.zbc.listFolder(relative));
+    const result = response.workspace || response;
     if (result.error) throw new Error(result.error);
+    if (expected !== generation) return;
     container.replaceChildren();
     for (const entry of result.entries) {
       if (entry.directory) {
@@ -36,7 +41,29 @@ export function createFileBrowser(host, openFile, report) {
     }
   }
   return {
+    async connect(folders) {
+      generation++;
+      connected = true;
+      folderName = "VS Code workspace";
+      host.hidden = false;
+      host.closest(".workbench").classList.add("has-folder");
+      host.querySelector(".folderName").textContent = folderName;
+      await populate(host.querySelector(".fileTree"), "", { entries: folders });
+    },
+    disconnect() {
+      generation++;
+      connected = false;
+      folderName = "";
+      host.hidden = true;
+      host.querySelector(".fileTree").replaceChildren();
+      host.closest(".workbench").classList.remove("has-folder");
+    },
     async open() {
+      if (connected) {
+        const result = await window.zbc.requestEditor({ type: "workspace-choose", uri: "" });
+        if (result.error) throw new Error(result.error);
+        return;
+      }
       const result = await window.zbc.openFolder();
       if (result.canceled) return;
       if (result.error) throw new Error(result.error);

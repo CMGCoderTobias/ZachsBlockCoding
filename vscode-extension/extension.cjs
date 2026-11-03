@@ -1,7 +1,8 @@
 const vscode = require("vscode");
 const net = require("net");
 const crypto = require("crypto");
-const { channel, MAX_SOURCE } = require("./protocol.cjs");
+const { channel, MAX_SOURCE, LANGUAGES } = require("./protocol.cjs");
+const { workspacePath, listWorkspace } = require("./workspace.cjs");
 
 let disconnect = () => {};
 
@@ -18,6 +19,32 @@ function activate(context) {
   const pairingKey = "pairing:" + crypto.createHash("sha256").update(vscode.workspace.workspaceFile?.toString() || vscode.workspace.workspaceFolders?.map(folder => folder.uri.toString()).join("|") || "empty-window").digest("hex");
   const documents = new Map();
   const timers = new Map();
+  let tabTimer;
+  let tabQueue = Promise.resolve();
+  async function syncTabs() {
+    if (!ready) return;
+    send({ type: "workspace", folders: (await listWorkspace(vscode, "")).entries });
+    const uris = [...new Set(vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab => tab.input instanceof vscode.TabInputText).map(tab => tab.input.uri.toString()))];
+    const active = vscode.window.activeTextEditor?.document;
+    const ordered = [...new Set([...(active ? [active.uri.toString()] : []), ...uris])];
+    const open = new Set();
+    for (const uri of ordered.slice(0, 20)) {
+      if (!ready) return;
+      try {
+        const document = await vscode.workspace.openTextDocument(vscode.Uri.parse(uri));
+        if (eligible(document)) { open.add(uri); share(document, document === active); }
+      } catch {}
+    }
+    for (const [uri, document] of documents) if (!open.has(uri) && !document.isDirty) {
+      documents.delete(uri);
+      send({ type: "closed", uri });
+    }
+    send({ type: "tabs", uris: [...open], truncated: ordered.length > 20 });
+  }
+  function scheduleTabs() {
+    clearTimeout(tabTimer);
+    tabTimer = setTimeout(() => { tabQueue = tabQueue.then(syncTabs).catch(error => { if (ready) send({ type: "unavailable", message: error.message }); }); }, 60);
+  }
   const status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 10);
   status.text = "$(debug-disconnect) ZachsBlocks";
   status.command = "zachsblockcoding.connect";
@@ -30,13 +57,13 @@ function activate(context) {
   }
   function eligible(document) {
     return document && !document.isClosed && ["file", "untitled"].includes(document.uri.scheme)
-      && ["javascript", "javascriptreact"].includes(document.languageId) && Buffer.byteLength(document.getText()) <= MAX_SOURCE;
+      && LANGUAGES.includes(document.languageId) && Buffer.byteLength(document.getText()) <= MAX_SOURCE;
   }
   function share(document, active = false) {
     if (!ready) return;
     if (!document) { if (active) send({ type: "unavailable", message: "No active text editor in VS Code. Select a JavaScript/JSX file." }); return; }
     if (!eligible(document)) {
-      if (active) send({ type: "unavailable", message: `No blocks for ${document.languageId}: supported files are local JavaScript/JSX up to 1 MB.` });
+      if (active) send({ type: "unavailable", message: `Cannot share ${document.languageId}: only supported local text files up to 1 MB can be shared.` });
       if (documents.delete(document.uri.toString())) send({ type: "closed", uri: document.uri.toString() });
       return;
     }
@@ -49,6 +76,7 @@ function activate(context) {
     if (applying !== uri) send({ type: "snapshot", ...snapshot(document), active });
   }
   function closeConnection() {
+    clearTimeout(tabTimer);
     clearTimeout(reconnectTimer);
     ready = false;
     socket?.destroy();
@@ -108,6 +136,7 @@ function activate(context) {
           });
         } else { rememberedCode = null; void context.secrets.delete(pairingKey); }
         share(vscode.window.activeTextEditor?.document, true);
+        scheduleTabs();
       } else queue = queue.then(() => handle(message, activeSocket, transmit)).catch(() => activeSocket.destroy());
     });
     send = transmit;
@@ -121,7 +150,31 @@ function activate(context) {
     });
   }
   async function handle(message, activeSocket, transmit) {
-    if (socket !== activeSocket || !ready || !["edit", "save", "focus"].includes(message.type)) return;
+    if (socket !== activeSocket || !ready) return;
+    if (["workspace-list", "workspace-open", "workspace-choose"].includes(message.type)) {
+      try {
+        if (message.type === "workspace-list") {
+          transmit({ type: "result", requestId: message.requestId, ok: true, workspace: await listWorkspace(vscode, message.uri) });
+        } else if (message.type === "workspace-open") {
+          const uri = await workspacePath(vscode, message.uri);
+          const document = await vscode.workspace.openTextDocument(uri);
+          if (!eligible(document)) throw new Error("This file type or size is not supported.");
+          await vscode.window.showTextDocument(document, { preview: false, preserveFocus: true });
+          share(document, false);
+          transmit({ type: "result", requestId: message.requestId, ok: true, document: snapshot(document) });
+        } else {
+          const chosen = await vscode.window.showOpenDialog({ canSelectFiles: false, canSelectFolders: true, canSelectMany: false, title: "Open workspace in VS Code and ZachsBlockCoding" });
+          if (chosen?.[0]) {
+            const key = "pairing:" + crypto.createHash("sha256").update(chosen[0].toString()).digest("hex");
+            if (rememberedCode) await context.secrets.store(key, rememberedCode);
+            transmit({ type: "result", requestId: message.requestId, ok: true });
+            await vscode.commands.executeCommand("vscode.openFolder", chosen[0], { forceReuseWindow: true });
+          } else transmit({ type: "result", requestId: message.requestId, ok: true });
+        }
+      } catch (error) { transmit({ type: "result", requestId: message.requestId, ok: false, error: error.message }); }
+      return;
+    }
+    if (!["edit", "save", "focus"].includes(message.type)) return;
     const document = documents.get(message.uri);
     if (!eligible(document)) { transmit({ type: "result", requestId: message.requestId, ok: false, error: "Share this open JavaScript document first." }); return; }
     clearTimeout(timers.get(message.uri));
@@ -134,9 +187,9 @@ function activate(context) {
         const original = document.getText();
         if (!Number.isInteger(message.start) || !Number.isInteger(message.end) || message.start < 0 || message.end < message.start || message.end > original.length || typeof message.text !== "string"
           || Buffer.byteLength(original.slice(0, message.start) + message.text + original.slice(message.end)) > MAX_SOURCE) throw new Error("Invalid text edit.");
-        const editor = await vscode.window.showTextDocument(document, { preview: false, preserveFocus: true });
-        if (document.version !== message.baseVersion) throw new Error("Document changed before the edit could be applied.");
-        ok = await editor.edit(builder => builder.replace(new vscode.Range(document.positionAt(message.start), document.positionAt(message.end)), message.text), { undoStopBefore: true, undoStopAfter: true });
+        const edit = new vscode.WorkspaceEdit();
+        edit.replace(document.uri, new vscode.Range(document.positionAt(message.start), document.positionAt(message.end)), message.text);
+        ok = await vscode.workspace.applyEdit(edit);
       } else if (message.type === "save") ok = await document.save();
       else await vscode.window.showTextDocument(document, { preview: false, preserveFocus: true });
       transmit({ type: "result", requestId: message.requestId, ok, error: ok ? undefined : "VS Code could not apply this operation.", document: snapshot(document) });
@@ -166,6 +219,9 @@ function activate(context) {
       void vscode.window.showInformationMessage("VS Code forgot this pairing. Use Forget Pairing in the standalone app too to revoke its credential.");
     }),
     vscode.window.onDidChangeActiveTextEditor(editor => share(editor?.document, true)),
+    vscode.window.tabGroups.onDidChangeTabs(scheduleTabs),
+    vscode.window.tabGroups.onDidChangeTabGroups(scheduleTabs),
+    vscode.workspace.onDidChangeWorkspaceFolders(scheduleTabs),
     vscode.workspace.onDidChangeTextDocument(event => {
       const uri = event.document.uri.toString();
       if (!ready || !documents.has(uri) || applying === uri) return;

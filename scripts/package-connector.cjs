@@ -3,7 +3,7 @@ const path = require("path");
 
 const root = path.resolve(__dirname, "..");
 const manifest = JSON.parse(fs.readFileSync(path.join(root, "vscode-extension", "package.json"), "utf8"));
-const files = ["package.json", "extension.cjs", "protocol.cjs", "README.md"].map(name => ({ name: "extension/" + name, data: fs.readFileSync(path.join(root, "vscode-extension", name)) }));
+const files = ["package.json", "extension.cjs", "protocol.cjs", "workspace.cjs", "README.md"].map(name => ({ name: "extension/" + name, data: fs.readFileSync(path.join(root, "vscode-extension", name)) }));
 files.push({ name: "extension/icon.png", data: fs.readFileSync(path.join(root, "vscode-extension", "icon.png")) });
 files.push({ name: "extension/LICENSE", data: fs.readFileSync(path.join(root, "LICENSE")) });
 files.push({ name: "[Content_Types].xml", data: Buffer.from('<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="png" ContentType="image/png"/><Override PartName="/extension/LICENSE" ContentType="text/plain"/><Default Extension="json" ContentType="application/json"/><Default Extension="cjs" ContentType="application/javascript"/><Default Extension="md" ContentType="text/markdown"/><Default Extension="vsixmanifest" ContentType="text/xml"/></Types>') });

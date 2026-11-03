@@ -2,10 +2,8 @@ const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
 
-// NOTE: @zachscodingstream/engine's default export/main is broken in 0.0.1
-// (package.json points to core/index.js which doesn't exist). We import internal
-// modules directly.
-const { parseFile } = require("@zachscodingstream/engine/core/fileParser");
+const { fileParser: { parseFile } } = require("@zachscodingstream/engine");
+const engineVersion = require("@zachscodingstream/engine/package.json").version;
 
 function sha256(text) {
   return crypto.createHash("sha256").update(text, "utf8").digest("hex");
@@ -40,12 +38,12 @@ class Indexer {
     const hash = sha256(content);
 
     const prev = this.index.files[full];
-    if (prev && prev.hash === hash) {
+    if (prev && prev.hash === hash && prev.engineVersion === engineVersion) {
       return { ok: true, changed: false, parsed: prev.parsed };
     }
 
     const parsed = parseFile(full, content);
-    this.index.files[full] = { hash, parsed };
+    this.index.files[full] = { hash, parsed, engineVersion };
     this._save();
     return { ok: true, changed: true, parsed };
   }

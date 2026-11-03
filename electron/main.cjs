@@ -8,6 +8,9 @@ const { FileStore } = require("./fileStore.cjs");
 const { FileWatcher } = require("./fileWatcher.cjs");
 const { FolderStore } = require("./folderStore.cjs");
 const { EditorBridge } = require("./editorBridge.cjs");
+const { Analyzer } = require("./analyzer.cjs");
+const analyzer = new Analyzer();
+app.on("before-quit", () => { void analyzer.dispose(); });
 
 const runtime = runtimeDirectory({ packaged: app.isPackaged, executable: process.execPath, projectRoot: path.resolve(__dirname, ".."), override: process.env.ZBC_DATA_DIR });
 for (const name of ["userData", "sessionData", "temp", "crashDumps"]) {
@@ -44,6 +47,7 @@ if (smoke) {
   fs.writeFileSync(path.join(project, "one.js"), "const first = 1;");
   fs.writeFileSync(path.join(project, "two.js"), "const second = 2;");
   fs.writeFileSync(path.join(project, "notes.txt"), "Project notes");
+  fs.writeFileSync(path.join(project, "worker.py"), 'class Worker:\n    def run(self):\n        print("hello")\n\ndef other():\n    return 1\n');
   fs.writeFileSync(path.join(project, "windows.js"), '\uFEFFconst windows = 1;\r\nconst untouched = 2;\r\n');
   fs.writeFileSync(path.join(project, "nested", "nested.js"), "const nested = true;");
   dialog.showOpenDialog = async (_window, options) => ({ canceled: false, filePaths: [options?.properties?.includes("openDirectory") ? project : input] });
@@ -57,14 +61,11 @@ function trusted(event) {
 ipcMain.handle("zbc:open-source", async event => {
   try {
     trusted(event);
-    const choice = await dialog.showOpenDialog(win, { defaultPath: path.resolve(__dirname, ".."), properties: ["openFile"], filters: [{ name: "JavaScript", extensions: ["js", "mjs", "cjs", "jsx"] }] });
+    const { fileParser } = require("@zachscodingstream/engine");
+    const choice = await dialog.showOpenDialog(win, { defaultPath: path.resolve(__dirname, ".."), properties: ["openFile"], filters: [{ name: "Source files", extensions: fileParser.getSupportedExtensions().map(extension => extension.slice(1)) }, { name: "All files", extensions: ["*"] }] });
     if (choice.canceled) return { canceled: true };
     const result = store.open(choice.filePaths[0]);
     watcher.start();
-    try {
-      const { parseFile } = require("@zachscodingstream/engine/core/fileParser");
-      result.symbols = parseFile(choice.filePaths[0], result.source).symbols;
-    } catch {}
     return result;
   } catch (error) { return { error: error.message }; }
 });
@@ -114,6 +115,7 @@ handler("zbc:open-folder", async () => {
   return choice.canceled ? { canceled: true } : folders.open(choice.filePaths[0]);
 });
 handler("zbc:list-folder", relative => folders.list(relative));
+handler("zbc:analyze", payload => analyzer.analyze(payload));
 handler("zbc:open-project-source", relative => {
   const result = store.open(folders.resolve(relative));
   watcher.start();
@@ -146,10 +148,13 @@ handler("zbc:startup-ready", async () => {
   clearTimeout(startupTimer);
   if (packagedSmoke) {
     try {
-      const { parseFile } = require("@zachscodingstream/engine/core/fileParser");
-      const result = parseFile("smoke.js", "function packagedCheck() { return 1; }");
-      if (!Array.isArray(result.symbols)) throw new Error("Packaged analyzer is missing");
-      fs.writeFileSync(path.join(runtime, "packaged-smoke.json"), JSON.stringify({ ok: true, version: app.getVersion(), packaged: app.isPackaged, symbols: result.symbols.length, runtime }));
+      const languages = [];
+      for (const [filePath, source] of [["smoke.js", "function check() {}"], ["smoke.ts", "function check(value: string) {}"], ["smoke.py", "def check(): pass"], ["smoke.html", "<main></main>"], ["smoke.css", ".check {color:red}"], ["smoke.cpp", "void check() {}"], ["smoke.cs", "class Check {}"]]) {
+        const result = await analyzer.analyze({ filePath, source });
+        if (!result.supported || !result.symbolCount) throw new Error(`Packaged analyzer failed: ${filePath}`);
+        languages.push(filePath);
+      }
+      fs.writeFileSync(path.join(runtime, "packaged-smoke.json"), JSON.stringify({ ok: true, version: app.getVersion(), packaged: app.isPackaged, languages, runtime }));
       setTimeout(() => app.exit(0), 100);
     } catch (error) {
       fs.writeFileSync(path.join(runtime, "packaged-smoke.json"), JSON.stringify({ ok: false, error: error.message }));
@@ -162,7 +167,7 @@ handler("zbc:startup-ready", async () => {
 });
 handler("zbc:editor-edit", payload => bridge.edit(payload));
 handler("zbc:editor-request", payload => {
-  if (!payload || !["save", "focus"].includes(payload.type)) throw new Error("Unsupported editor operation.");
+  if (!payload || !["save", "focus", "workspace-list", "workspace-open", "workspace-choose"].includes(payload.type)) throw new Error("Unsupported editor operation.");
   return bridge.request({ type: payload.type, uri: payload.uri });
 });
 

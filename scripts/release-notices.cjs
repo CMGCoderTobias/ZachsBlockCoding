@@ -9,7 +9,7 @@ const inventory = [];
 for (const [relative, metadata] of Object.entries(lock.packages)) {
   if (!relative || metadata.dev) continue;
   const directory = path.join(root, relative);
-  const manifest = JSON.parse(fs.readFileSync(path.join(directory, "package.json"), "utf8"));
+  const manifest = JSON.parse(fs.readFileSync(path.join(directory, "package.json"), "utf8").replace(/^\uFEFF/, ""));
   const licenses = fs.readdirSync(directory).filter(name => /^(licen[sc]e|notice|copying)(\.|$)/i.test(name) && fs.statSync(path.join(directory, name)).isFile());
   const label = relative.replace(/[^a-zA-Z0-9._-]/g, "_");
   for (const filename of licenses) fs.copyFileSync(path.join(directory, filename), path.join(destination, label + "-" + filename));

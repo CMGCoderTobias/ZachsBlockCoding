@@ -58,6 +58,12 @@ class EditorBridge {
           if (previous && document.version < previous.version) return;
           this.documents.set(document.uri, document);
           this.notify({ type: "snapshot", document, active: !!message.active });
+        } else if (message.type === "workspace") {
+          if (!Array.isArray(message.folders) || message.folders.length > 100) throw new Error("Invalid workspace roots");
+          this.notify({ type: "workspace", folders: message.folders });
+        } else if (message.type === "tabs") {
+          if (!Array.isArray(message.uris) || message.uris.length > 20 || message.uris.some(uri => typeof uri !== "string")) throw new Error("Invalid tabs");
+          this.notify({ type: "tabs", uris: message.uris, truncated: !!message.truncated });
         } else if (message.type === "unavailable") {
           this.notify({ type: "unavailable", message: String(message.message || "No supported active editor").slice(0, 500) });
         } else if (message.type === "closed") {
@@ -74,7 +80,7 @@ class EditorBridge {
             this.documents.set(document.uri, document);
             this.notify({ type: "snapshot", document });
           }
-          request.resolve({ ok: message.ok === true, error: message.error, document: message.document });
+          request.resolve({ ok: message.ok === true, error: message.error, document: message.document, workspace: message.workspace });
         }
       });
       socket.on("error", () => {});
@@ -106,14 +112,16 @@ class EditorBridge {
     return { code: `zbc1:${server.address().port}:${token}` };
   }
   request(message) {
-    if (!this.send || !this.documents.has(message.uri)) return Promise.resolve({ ok: false, error: "This document is not connected to VS Code." });
+    const workspaceRequest = ["workspace-list", "workspace-open", "workspace-choose"].includes(message.type);
+    if (!this.send || (!workspaceRequest && !this.documents.has(message.uri))) return Promise.resolve({ ok: false, error: "This document is not connected to VS Code." });
+    if (workspaceRequest && (typeof message.uri !== "string" || message.uri.length > 4096)) throw new Error("Invalid workspace request.");
     if ([...this.pending.values()].some(request => request.uri === message.uri)) return Promise.resolve({ ok: false, error: "Wait for the previous VS Code edit to finish." });
     const requestId = crypto.randomUUID();
     return new Promise(resolve => {
       const timer = setTimeout(() => {
         this.pending.delete(requestId);
         resolve({ ok: false, error: "VS Code did not acknowledge the edit. Reload the VS Code version before retrying." });
-      }, 10000);
+      }, message.type === "workspace-choose" ? 120000 : 10000);
       this.pending.set(requestId, { resolve, timer, uri: message.uri });
       this.send({ ...message, requestId });
     });
